@@ -1,21 +1,83 @@
+import uuid
 from collections import Counter
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
 
-from src.nodes import start_node
-from src.tools import TOOLS
-
-TOOLS_BY_NAME = {t.name: t for t in TOOLS}
+from src.nodes import call_tool, check, check_approval, start_node
+from src.state import AgentState
 
 st.set_page_config(page_title="ReAct ChatAI", page_icon="🤖", layout="wide")
 
 
+def ui_human_verification(state: AgentState) -> dict:
+    """Handle human approval state injected by the Streamlit UI."""
+    if state.get("human_approved"):
+        return {"human_approved": True}
+
+    last_message = state["messages"][-1]
+    tool_calls = getattr(last_message, "tool_calls", [])
+    rejection_messages = [
+        ToolMessage(
+            content="Tool execution was rejected by the human user.",
+            tool_call_id=tc["id"],
+            name=tc["name"],
+        )
+        for tc in tool_calls
+    ]
+    return {"human_approved": False, "messages": rejection_messages}
+
+
+@st.cache_resource
+def get_ui_graph():
+    """Compile StateGraph with MemorySaver and interrupt before human_verification."""
+    builder = StateGraph(AgentState)
+    builder.add_node("start", start_node)
+    builder.add_node("human_verification", ui_human_verification)
+    builder.add_node("call_tool", call_tool)
+
+    builder.add_edge(START, "start")
+    builder.add_conditional_edges(
+        "start",
+        check,
+        {"human_verification": "human_verification", "end": END},
+    )
+    builder.add_conditional_edges(
+        "human_verification",
+        check_approval,
+        {"call_tool": "call_tool", "start": "start"},
+    )
+    builder.add_edge("call_tool", "start")
+
+    return builder.compile(
+        checkpointer=MemorySaver(),
+        interrupt_before=["human_verification"],
+    )
+
+
 def init_session():
+    if "thread_id" not in st.session_state:
+        st.session_state.thread_id = str(uuid.uuid4())
     if "messages" not in st.session_state:
         st.session_state.messages = []
     if "human_approved" not in st.session_state:
         st.session_state.human_approved = False
     if "pending_tool_calls" not in st.session_state:
+        st.session_state.pending_tool_calls = []
+
+
+def get_config() -> dict:
+    return {"configurable": {"thread_id": st.session_state.thread_id}}
+
+
+def sync_state(result: dict):
+    st.session_state.messages = result.get("messages", [])
+    st.session_state.human_approved = result.get("human_approved", False)
+    if st.session_state.messages:
+        last_msg = st.session_state.messages[-1]
+        st.session_state.pending_tool_calls = getattr(last_msg, "tool_calls", []) or []
+    else:
         st.session_state.pending_tool_calls = []
 
 
@@ -51,30 +113,17 @@ def render_sidebar():
                 st.markdown(f"**{i + 1}. {role}:** {content}")
 
         if st.button("🗑️ Clear Chat", use_container_width=True):
+            st.session_state.thread_id = str(uuid.uuid4())
             st.session_state.messages = []
             st.session_state.human_approved = False
             st.session_state.pending_tool_calls = []
             st.rerun()
 
 
-def run_start_step():
-    result = start_node(
-        {
-            "messages": st.session_state.messages,
-            "human_approved": st.session_state.human_approved,
-        }
-    )
-    ai_msg = result["messages"][-1]
-    st.session_state.messages.append(ai_msg)
-    tool_calls = getattr(ai_msg, "tool_calls", None)
-    if tool_calls:
-        st.session_state.pending_tool_calls = tool_calls
-    else:
-        st.session_state.pending_tool_calls = []
-
-
 def main():
     init_session()
+    graph = get_ui_graph()
+    config = get_config()
     render_sidebar()
 
     st.title("🤖 LangGraph ReAct ChatAI")
@@ -101,43 +150,25 @@ def main():
 
             col1, col2 = st.columns(2)
             if col1.button("✅ Approve", use_container_width=True):
-                st.session_state.human_approved = True
-                tool_messages = []
-                for tc in st.session_state.pending_tool_calls:
-                    tool_fn = TOOLS_BY_NAME[tc["name"]]
-                    output = tool_fn.invoke(tc["args"])
-                    tool_messages.append(
-                        ToolMessage(
-                            content=str(output),
-                            tool_call_id=tc["id"],
-                            name=tc["name"],
-                        )
-                    )
-                st.session_state.messages.extend(tool_messages)
-                st.session_state.pending_tool_calls = []
-                run_start_step()
+                graph.update_state(config, {"human_approved": True})
+                result = graph.invoke(None, config)
+                sync_state(result)
                 st.rerun()
 
             if col2.button("❌ Reject", use_container_width=True):
-                st.session_state.human_approved = False
-                reject_msgs = [
-                    ToolMessage(
-                        content="Tool execution was rejected by the human user.",
-                        tool_call_id=tc["id"],
-                        name=tc["name"],
-                    )
-                    for tc in st.session_state.pending_tool_calls
-                ]
-                st.session_state.messages.extend(reject_msgs)
-                st.session_state.pending_tool_calls = []
-                run_start_step()
+                graph.update_state(config, {"human_approved": False})
+                result = graph.invoke(None, config)
+                sync_state(result)
                 st.rerun()
 
     if prompt := st.chat_input("Ask me anything (math or web search)..."):
-        st.session_state.messages.append(HumanMessage(content=prompt))
         with st.chat_message("user"):
             st.markdown(prompt)
-        run_start_step()
+        result = graph.invoke(
+            {"messages": [HumanMessage(content=prompt)], "human_approved": False},
+            config,
+        )
+        sync_state(result)
         st.rerun()
 
 
